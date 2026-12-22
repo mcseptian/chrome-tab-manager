@@ -48,18 +48,45 @@ async function processTab(tab) {
     // are treated as the same tab.
     const allTabsInAllWindows = await chrome.tabs.query({});
     const normalizedCurrent = normalizeUrlForDuplicate(tab.url);
-    const duplicate = allTabsInAllWindows.find(
-      (t) => t.id !== tab.id && normalizeUrlForDuplicate(t.url) === normalizedCurrent,
+    const duplicates = allTabsInAllWindows.filter(
+      (t) => normalizeUrlForDuplicate(t.url) === normalizedCurrent,
     );
 
-    if (duplicate) {
-      debugLog("[Tab Manager] Duplicate tab found:", tab.url, "existing tab:", duplicate.id);
-      try {
-        await chrome.tabs.update(duplicate.id, { active: true });
-        await chrome.windows.update(duplicate.windowId, { focused: true });
-        await chrome.tabs.remove(tab.id);
-      } catch (e) {
-        console.error("[Tab Manager] Duplicate Removal Error:", e);
+    if (duplicates.length > 1) {
+      // Keep the oldest tab (lowest ID) so the choice is deterministic even when
+      // processTab runs for multiple tabs involved in the same duplicate set.
+      duplicates.sort((a, b) => a.id - b.id);
+      const [keeper, ...toClose] = duplicates;
+      const keeperStillExists = allTabsInAllWindows.some((t) => t.id === keeper.id);
+      debugLog(
+        "[Tab Manager] Duplicate tabs found:",
+        tab.url,
+        "keeper:",
+        keeper.id,
+        "closing:",
+        toClose.map((t) => t.id),
+      );
+
+      // Only focus the keeper when the tab being processed is one of the duplicates
+      // slated for removal (i.e. this run was triggered by the newer/duplicate tab).
+      if (toClose.some((t) => t.id === tab.id) && keeperStillExists) {
+        try {
+          await chrome.tabs.update(keeper.id, { active: true });
+          await chrome.windows.update(keeper.windowId, { focused: true });
+        } catch (e) {
+          console.error("[Tab Manager] Duplicate Focus Error:", e);
+        }
+      }
+
+      for (const dup of toClose) {
+        try {
+          await chrome.tabs.remove(dup.id);
+        } catch (e) {
+          // Tab may already have been closed by a concurrent run.
+          if (!String(e && e.message).includes("No tab with id")) {
+            console.error("[Tab Manager] Duplicate Removal Error:", e);
+          }
+        }
       }
       return;
     }
